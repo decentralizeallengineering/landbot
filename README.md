@@ -1,14 +1,18 @@
+![Sixteen branches, one of them broken: nine test runs find it, fifteen land](docs/result.png)
+
 # landbot
 
-[![tests](https://github.com/decentralizeallengineering/landbot/actions/workflows/tests.yml/badge.svg)](https://github.com/decentralizeallengineering/landbot/actions/workflows/tests.yml) ![license](https://img.shields.io/badge/license-Apache--2.0-blue)
+**A local merge queue for code written by agents.** It tests the whole batch at once, halves it when it is red, lands the good branches and rejects the bad one with its log. No CI service.
 
-A local merge queue for code written by AI agents. It needs no CI service. Python 3.10+, standard library only, plus git.
+[![tests](https://github.com/decentralizeallengineering/landbot/actions/workflows/tests.yml/badge.svg)](https://github.com/decentralizeallengineering/landbot/actions) [![release](https://img.shields.io/github/v/release/decentralizeallengineering/landbot?color=1C2A4C)](https://github.com/decentralizeallengineering/landbot/releases) [![python](https://img.shields.io/badge/python-3.10%2B-1C2A4C)](https://github.com/decentralizeallengineering/landbot#readme) [![license](https://img.shields.io/badge/license-Apache--2.0-1C2A4C)](LICENSE)
+
+## How it works
 
 Agents push branches named `ready/<name>`. `landbot run` merges them onto main in a temporary worktree, runs your gate command once on the whole batch, and lands the batch if it is green. If it is red, landbot halves the batch and re-gates until the bad refs are found. Landed refs are renamed `landed/<name>`. Bad refs are renamed `rejected/<name>` and their gate output is saved to `rejects/<name>.log`. Branches are taken oldest first, so a single bad branch cannot block the others.
 
 ## Install
 
-    pip install .
+    pip install git+https://github.com/decentralizeallengineering/landbot
 
 or run `python3 landbot.py` directly.
 
