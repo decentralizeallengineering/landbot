@@ -1,10 +1,12 @@
-![Sixteen branches, one of them broken: nine test runs find it, fifteen land](docs/result.png)
+![landbot](docs/banner.webp)
 
 # landbot
 
 **A local merge queue for code written by agents.** It tests the whole batch at once, halves it when it is red, lands the good branches and rejects the bad one with its log. No CI service.
 
-[![tests](https://github.com/decentralizeallengineering/landbot/actions/workflows/tests.yml/badge.svg)](https://github.com/decentralizeallengineering/landbot/actions) [![release](https://img.shields.io/github/v/release/decentralizeallengineering/landbot?color=1C2A4C)](https://github.com/decentralizeallengineering/landbot/releases) [![python](https://img.shields.io/badge/python-3.10%2B-1C2A4C)](https://github.com/decentralizeallengineering/landbot#readme) [![license](https://img.shields.io/badge/license-Apache--2.0-1C2A4C)](LICENSE)
+[![tests](https://img.shields.io/github/actions/workflow/status/decentralizeallengineering/landbot/tests.yml?label=tests&labelColor=000000)](https://github.com/decentralizeallengineering/landbot/actions) [![release](https://img.shields.io/github/v/release/decentralizeallengineering/landbot?color=f0dfae&labelColor=000000)](https://github.com/decentralizeallengineering/landbot/releases) [![python](https://img.shields.io/badge/python-3.10%2B-f0dfae?labelColor=000000)](https://github.com/decentralizeallengineering/landbot#readme) [![license](https://img.shields.io/badge/license-Apache--2.0-f0dfae?labelColor=000000)](LICENSE)
+
+![Sixteen branches, one of them broken: nine test runs find it, fifteen land](docs/result.png)
 
 ## How it works
 
