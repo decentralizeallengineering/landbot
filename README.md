@@ -1,12 +1,12 @@
-![landbot](docs/banner.webp)
+![landbot](docs/banner.gif)
 
 # landbot
 
-**A local merge queue for code written by agents.** It tests the whole batch at once, halves it when it is red, lands the good branches and rejects the bad one with its log. No CI service.
+A local merge queue for git branches. It tests a batch, halves it when the tests fail, lands the good branches and rejects the bad one with its log.
 
-[![tests](https://img.shields.io/github/actions/workflow/status/decentralizeallengineering/landbot/tests.yml?label=tests&labelColor=000000)](https://github.com/decentralizeallengineering/landbot/actions) [![release](https://img.shields.io/github/v/release/decentralizeallengineering/landbot?color=f0dfae&labelColor=000000)](https://github.com/decentralizeallengineering/landbot/releases) [![python](https://img.shields.io/badge/python-3.10%2B-f0dfae?labelColor=000000)](https://github.com/decentralizeallengineering/landbot#readme) [![license](https://img.shields.io/badge/license-Apache--2.0-f0dfae?labelColor=000000)](LICENSE)
+The number in the picture: sixteen demo branches, one of them broken. Nine test runs, fifteen landed, one rejected.
 
-![Sixteen branches, one of them broken: nine test runs find it, fifteen land](docs/result.png)
+Python 3.10+. Apache-2.0.
 
 ## How it works
 
