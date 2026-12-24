@@ -25,7 +25,8 @@ class Locked(Exception):
 
 
 def git(*args, cwd, check=True):
-    p = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=False)
+    # git's own clean-up in the background can remove the entry of a worktree that is in use
+    p = subprocess.run(["git", "-c", "maintenance.auto=false", *args], cwd=cwd, capture_output=True, text=True, check=False)
     if check and p.returncode:
         raise RuntimeError("git %s failed: %s" % (" ".join(args), p.stderr.strip()))
     return p
@@ -190,7 +191,7 @@ def clean_up(root):
     for line in git("worktree", "list", "--porcelain", cwd=root).stdout.splitlines():
         wt = line[len("worktree "):]
         tmp = os.path.dirname(wt)
-        if not line.startswith("worktree ") or os.path.basename(wt) != "wt" \
+        if not line.startswith("worktree ") or os.path.basename(wt) not in ("wt", os.path.basename(tmp)) \
                 or not os.path.basename(tmp).startswith("landbot-"):
             continue
         try:
@@ -203,7 +204,6 @@ def clean_up(root):
         git("worktree", "remove", "--force", wt, cwd=root, check=False)
         shutil.rmtree(tmp, ignore_errors=True)
         print("cleaned up after a killed run: %s" % tmp)
-    git("worktree", "prune", cwd=root)
 
 
 class Queue:
@@ -225,7 +225,7 @@ class Queue:
         Returns (status, tip, culprit, output); status is "green", "red", "conflict" or "unjudged".
         """
         tmp = tempfile.mkdtemp(prefix="landbot-")
-        wt = os.path.join(tmp, "wt")
+        wt = os.path.join(tmp, os.path.basename(tmp))  # git lists it by this name; one used twice could show us the commit of another copy
         try:
             git("worktree", "add", "--detach", wt, self.main, cwd=self.root)
             for n in names:

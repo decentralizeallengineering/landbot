@@ -137,7 +137,7 @@ def test_a_killed_run_leaves_nothing_behind(repo, tmp_path, capsys, sig):
     env = dict(os.environ, TMPDIR=str(tmp))
     p = subprocess.Popen([sys.executable, landbot.__file__, "run", "--repo", repo], env=env)
     deadline = time.time() + 20
-    while not list(tmp.glob("landbot-*/wt/a.txt")) and time.time() < deadline:
+    while not list(tmp.glob("landbot-*/landbot-*/a.txt")) and time.time() < deadline:
         time.sleep(0.05)
     landbot.main(["status", "--repo", repo])
     assert "state: running" in capsys.readouterr().out
@@ -373,3 +373,32 @@ def test_full_disk_rejects_nothing_and_the_next_run_lands(tmp_path, monkeypatch,
     assert git(r, "status", "--porcelain") == "" and os.listdir(os.path.join(disk, "tmp")) == []
     shutil.rmtree(os.path.join(disk, "tmp"))
     shutil.rmtree(r)
+
+
+def test_another_working_copy_that_took_our_name_in_git_is_not_landed(repo, tmp_path):
+    """git tidies its list of worktrees in the background. A moment late, it removes the entry of a copy that is in use, and the next copy gets its name."""
+    add_branch(repo, "a")
+    git(repo, "checkout", "-q", "-b", "draft", "main")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "nobody judged this")
+    git(repo, "checkout", "-q", "main")
+    before = git(repo, "rev-parse", "main")
+    set_gate(repo, 'rm -r $(git rev-parse --absolute-git-dir) && git -C %s worktree add -q --detach %s draft' % (repo, tmp_path / "wt"))
+    assert landbot.main(["run", "--repo", repo]) == landbot.EXIT_UNJUDGED
+    assert git(repo, "log", "--format=%s", "main").count("nobody judged this") == 0
+    assert git(repo, "merge-base", "main", before.strip()) == before and landbot.branches(repo, "ready") == ["a"]
+
+
+def test_a_worktree_of_yours_on_a_disk_that_is_away_is_not_forgotten(repo, tmp_path):
+    git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "mine"), "main")
+    os.rename(tmp_path / "mine", tmp_path / "away")
+    add_branch(repo, "a")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    os.rename(tmp_path / "away", tmp_path / "mine")
+    assert git(tmp_path / "mine", "status", "--porcelain") == ""
+
+
+def test_the_entry_of_a_killed_run_goes_also_when_its_folder_is_gone(repo, tmp_path):
+    git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "landbot-x" / "wt"), "main")
+    subprocess.run(["rm", "-r", str(tmp_path / "landbot-x")], check=True)
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert git(repo, "worktree", "list").count("\n") == 1
