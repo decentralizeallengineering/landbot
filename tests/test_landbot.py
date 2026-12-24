@@ -1,6 +1,8 @@
 import os
+import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -123,3 +125,41 @@ def test_branch_that_removes_the_gate_script_is_rejected(repo):
     git(repo, "checkout", "-q", "main")
     assert landbot.main(["run", "--repo", repo]) == 0
     assert landbot.branches(repo, "rejected") == ["bad"] and landbot.branches(repo, "landed") == ["good"]
+
+
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM])
+def test_a_killed_run_leaves_nothing_behind(repo, tmp_path, capsys, sig):
+    set_gate(repo, "sleep 61")
+    add_branch(repo, "a")
+    tmp = tmp_path / "tmp"
+    tmp.mkdir()
+    env = dict(os.environ, TMPDIR=str(tmp))
+    p = subprocess.Popen([sys.executable, landbot.__file__, "run", "--repo", repo], env=env)
+    deadline = time.time() + 20
+    while not list(tmp.glob("landbot-*/wt/a.txt")) and time.time() < deadline:
+        time.sleep(0.05)
+    landbot.main(["status", "--repo", repo])
+    assert "state: running" in capsys.readouterr().out
+    p.send_signal(sig)
+    p.wait(20)
+    if sig == signal.SIGTERM:  # a polite stop cleans up at once
+        assert list(tmp.iterdir()) == []
+    landbot.main(["status", "--repo", repo])
+    assert ("state: idle, the last run was killed" if sig == signal.SIGKILL else "state: idle\n") in capsys.readouterr().out
+    gate = subprocess.run(["pgrep", "-f", "^sleep 61$"], capture_output=True, text=True).stdout
+    assert bool(gate) == (sig == signal.SIGKILL)
+    git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "mine"), "main")  # a worktree of the user
+    set_gate(repo, "true")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert landbot.branches(repo, "landed") == ["a"]
+    assert list(tmp.iterdir()) == []
+    assert subprocess.run(["pgrep", "-f", "^sleep 61$"]).returncode == 1  # its gate is stopped too
+    assert git(repo, "worktree", "list").count("\n") == 2 and (tmp_path / "mine").exists()
+
+
+def test_an_empty_lock_is_not_a_running_process(repo, capsys):
+    with open(os.path.join(repo, ".git", "landbot.lock"), "w"):
+        pass
+    landbot.main(["status", "--repo", repo])
+    assert "running" not in capsys.readouterr().out
+    assert landbot.main(["run", "--repo", repo]) == 0

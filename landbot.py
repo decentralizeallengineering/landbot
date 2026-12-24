@@ -82,21 +82,25 @@ class Lock:
     def held(self):
         try:
             with open(self.path) as f:
-                return pid_alive(int(f.read().strip() or 0))
+                pid = int(f.read().strip() or 0)
+            return pid > 0 and pid_alive(pid)
         except (OSError, ValueError):
             return False
 
     def __enter__(self):
         for _ in range(2):
+            mine = "%s.%d" % (self.path, os.getpid())
+            with open(mine, "w") as f:
+                f.write(str(os.getpid()))
             try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.link(mine, self.path)  # the lock appears with its number in it, never empty
             except FileExistsError:
                 if self.held():
                     raise Locked(self.path)
                 os.unlink(self.path)  # stale lock
                 continue
-            with os.fdopen(fd, "w") as f:
-                f.write(str(os.getpid()))
+            finally:
+                os.unlink(mine)
             return self
         raise Locked(self.path)
 
@@ -109,17 +113,43 @@ def run_gate(cmd, cwd, timeout):
     """Run the gate command; returns (exit code, combined output). A timeout is code 1."""
     p = subprocess.Popen(cmd, shell=True, cwd=cwd, text=True, start_new_session=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    with open(os.path.join(os.path.dirname(cwd), "gate.pid"), "w") as f:
+        f.write(str(p.pid))
     try:
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         out = (p.communicate()[0] or "") + "\nlandbot: gate timed out after %ss\n" % timeout
         return 1, out
+    except BaseException:  # landbot itself is being stopped
+        os.killpg(p.pid, signal.SIGKILL)
+        raise
     return p.returncode, out
 
 
 class GateCannotRun(Exception):
     """The shell did not find the gate command, or may not run it, on main itself."""
+
+
+def clean_up(root):
+    """Remove what a killed run left: its gate process, worktree and folder. Call it only with the lock held."""
+    for line in git("worktree", "list", "--porcelain", cwd=root).stdout.splitlines():
+        wt = line[len("worktree "):]
+        tmp = os.path.dirname(wt)
+        if not line.startswith("worktree ") or os.path.basename(wt) != "wt" \
+                or not os.path.basename(tmp).startswith("landbot-"):
+            continue
+        try:
+            with open(os.path.join(tmp, "gate.pid")) as f:
+                pid = int(f.read())
+            if os.readlink("/proc/%d/cwd" % pid) == os.path.realpath(wt):  # still ours, not a reused number
+                os.killpg(pid, signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+        git("worktree", "remove", "--force", wt, cwd=root, check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+        print("cleaned up after a killed run: %s" % tmp)
+    git("worktree", "prune", cwd=root)
 
 
 class Queue:
@@ -196,6 +226,7 @@ def cmd_run(root):
         return EXIT_PAUSED
     try:
         with Lock(root):
+            clean_up(root)
             cfg = load_config(root)
             batch = branches(root, "ready")[: int(cfg["batch_size"])]
             if not batch:
@@ -216,8 +247,10 @@ def cmd_status(root):
     paused = os.path.exists(os.path.join(root, ".pause"))
     print("main: %s   gate: %s   batch_size: %s   timeout: %ss" %
           (cfg["main"], cfg["gate"], cfg["batch_size"], cfg["timeout"]))
-    print("state: %s%s" % ("paused" if paused else "running",
-                           ", locked" if Lock(root).held() else ""))
+    lock = Lock(root)
+    killed = not lock.held() and os.path.exists(lock.path)
+    print("state: %s%s%s" % ("running" if lock.held() else "idle", ", paused" if paused else "",
+                             ", the last run was killed" if killed else ""))
     for prefix in ("ready", "landed", "rejected"):
         names = branches(root, prefix)
         print("%s (%d)" % (prefix, len(names)))
@@ -231,6 +264,7 @@ def main(argv=None):
     ap.add_argument("command", choices=["run", "status"])
     ap.add_argument("--repo", default=".", help="path to the git repo (default: current directory)")
     args = ap.parse_args(argv)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that a stopped run cleans up
     root = repo_root(args.repo)
     return {"run": cmd_run, "status": cmd_status}[args.command](root)
 

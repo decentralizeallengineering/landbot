@@ -27,7 +27,7 @@ or run `python3 landbot.py` directly.
 Copy `landbot.toml.example` to `landbot.toml` in the repo root. Keys: `gate` (command, default `pytest -q`), `main` (default `main`), `batch_size` (default 8), `timeout` (seconds, default 600). Add `.pause` and `rejects/` to the repo's `.gitignore`.
 
 - `touch .pause` stops runs (exit code 3); delete it to resume.
-- A lock file in the git directory prevents two runs at once (exit code 4). A lock left by a dead process is taken over.
+- A lock file in the git directory prevents two runs at once (exit code 4). If a run was killed, `landbot status` says so, and the next run removes its lock, worktree and gate process first (finding that process needs Linux).
 - Landing moves main to the gated batch commit with a fast-forward. If main is checked out in the repo, the working tree is updated too.
 
 - If the gate command is not found or may not run, also on main itself, nothing is rejected: landbot prints the shell's error (exit code 5). It cannot see this for `python3 -m pytest` without pytest, which looks like a failing test.
@@ -49,6 +49,13 @@ rejected parser (log: rejects/parser.log)
 From another clone, an agent hands in a branch with `git push origin my-branch:ready/fix-parser`.
 
 The `systemd/` directory has a oneshot service, a path unit that fires when a `ready/*` branch appears, and a five-minute timer. Edit the paths, then copy them to `/etc/systemd/system/` and enable the path or timer unit. The path unit only sees loose refs; run `git config gc.packRefs false` if the repo packs refs, or use the timer.
+
+## Update and remove
+
+    pip install -U git+https://github.com/decentralizeallengineering/landbot
+    pip uninstall landbot
+
+Disable the systemd units first if you use them. Each repository keeps its `landed/*` and `rejected/*` branches, `landbot.toml` and `rejects/` until you delete them.
 
 ## Tests
 
