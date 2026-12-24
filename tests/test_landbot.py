@@ -292,6 +292,50 @@ def test_killed_at_every_step_of_a_landing(repo, tmp_path, step):
         assert f.read() == "my open work\n"
 
 
+@pytest.mark.parametrize("name", ["index.lock", "refs/heads/main.lock", "refs/heads/ready/a.lock", "refs/heads/landed/a.lock",
+                                  "packed-refs.lock", "HEAD.lock"])
+def test_a_git_lock_left_by_a_killed_landing_is_cleared(repo, monkeypatch, name):
+    add_branch(repo, "a")
+    real, git_dir = landbot.git, os.path.join(repo, ".git")
+
+    def cut(*args, cwd, check=True):
+        if args[0] == "read-tree" and "-n" not in args:
+            raise KeyboardInterrupt
+        return real(*args, cwd=cwd, check=check)
+    monkeypatch.setattr(landbot, "git", cut)
+    with pytest.raises(KeyboardInterrupt):
+        landbot.main(["run", "--repo", repo])
+    monkeypatch.setattr(landbot, "git", real)
+    real_restore = landbot.restore
+
+    def late(*args):  # the dying git makes its lock only now
+        if not made:
+            made.append(1)
+            os.makedirs(os.path.dirname(os.path.join(git_dir, name)), exist_ok=True)
+            open(os.path.join(git_dir, name), "w").close()
+        return real_restore(*args)
+    made = []
+    monkeypatch.setattr(landbot, "restore", late)
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert landbot.branches(repo, "landed") == ["a"] and git(repo, "status", "--porcelain") == ""
+
+
+def test_a_ref_lock_from_a_killed_run_is_cleared_before_the_next(repo):
+    add_branch(repo, "a")
+    open(os.path.join(repo, ".git", "refs", "heads", "main.lock"), "w").close()
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert landbot.branches(repo, "landed") == ["a"]
+
+
+def test_the_log_names_the_rejected_commit(repo):
+    add_branch(repo, "a", "BAD")
+    add_branch(repo, "b")
+    commit = git(repo, "rev-parse", "ready/a").strip()
+    landbot.main(["run", "--repo", repo])
+    with open(os.path.join(repo, "rejects", "a.log")) as f:
+        assert f.readline() == "commit %s\n" % commit
+
+
 def add_branch_beside(repo, tmp_path, name):
     """A new ready branch without touching the checkout of main."""
     wt = str(tmp_path / ("wt-" + name))

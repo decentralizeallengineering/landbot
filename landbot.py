@@ -264,7 +264,40 @@ class Queue:
         os.unlink(self.journal)
 
     def recover(self):
-        """Finish a landing that was cut: the journal says from where to where."""
+        """Finish a landing that was cut. A killed git can still leave a lock just after we looked, so try again then."""
+        for last in (False, False, True):
+            self.clear_locks()
+            try:
+                return self.finish_cut()
+            except RuntimeError as e:
+                if last or ".lock" not in str(e):
+                    raise
+
+    def clear_locks(self):
+        """Remove lock files a killed git left on what landbot writes. A git at work holds them only for a moment."""
+        top = os.path.dirname(self.journal)
+        heads = os.path.join(top, "refs", "heads")
+        locks = [os.path.join(top, self.main + ".lock"), os.path.join(top, "packed-refs.lock")]
+        if os.path.exists(self.journal):
+            locks += [os.path.join(top, "index.lock"), os.path.join(top, "HEAD.lock")]
+        for prefix in ("ready", "landed", "rejected"):
+            for folder, _, files in os.walk(os.path.join(heads, prefix)):
+                locks += [os.path.join(folder, f) for f in files if f.endswith(".lock")]
+
+        def mark(path):
+            try:
+                return os.stat(path).st_mtime_ns, os.stat(path).st_ino
+            except FileNotFoundError:
+                return None
+        seen = {path: mark(path) for path in locks if mark(path)}
+        if seen:
+            time.sleep(2)
+        for path, was in seen.items():
+            if mark(path) == was:
+                os.unlink(path)
+
+    def finish_cut(self):
+        """The journal says from where to where the landing went."""
         try:
             with open(self.journal) as f:
                 cut = json.load(f)
@@ -275,13 +308,6 @@ class Queue:
             return os.unlink(self.journal)
         head = git("symbolic-ref", "-q", "HEAD", cwd=self.root, check=False).stdout.strip()
         if cut["files"] and head == self.main:
-            index_lock = os.path.join(os.path.dirname(self.journal), "index.lock")
-            for _ in range(20):  # its git may still be at work
-                if not os.path.exists(index_lock):
-                    break
-                time.sleep(0.1)
-            else:
-                os.unlink(index_lock)
             restore(self.root, cut["old"], cut["new"], os.path.join(os.path.dirname(self.journal), "landbot-saved"))
         print("finished a landing that was cut")
         self.finish(cut["names"])
@@ -295,7 +321,8 @@ class Queue:
         if prefix == "rejected":
             log = os.path.join(self.root, "rejects", new + ".log")
             os.makedirs(os.path.dirname(log), exist_ok=True)
-            write_whole(log, self.log)
+            commit = git("rev-parse", "refs/heads/ready/" + name, cwd=self.root).stdout
+            write_whole(log, "commit " + commit + self.log)
         git("branch", "-m", "ready/" + name, prefix + "/" + new, cwd=self.root)
         self.renamed = new
         return "" if new == name else " as " + new
