@@ -16,6 +16,8 @@ If your branches meet on GitHub, use its merge queue; landbot is for one machine
 
 ## Install
 
+Ubuntu and Debian refuse `pip install` outside a virtual environment. There, first run `sudo apt install git python3-venv && python3 -m venv .venv && . .venv/bin/activate`.
+
     pip install git+https://github.com/decentralizeallengineering/landbot
 
 or run `python3 landbot.py` directly.
@@ -28,11 +30,23 @@ Copy `landbot.toml.example` to `landbot.toml` in the repo root. Keys: `gate` (co
 - A lock file in the git directory prevents two runs at once (exit code 4). A lock left by a dead process is taken over.
 - Landing moves main to the gated batch commit with a fast-forward. If main is checked out in the repo, the working tree is updated too.
 
+- If the gate command is not found or may not run, also on main itself, nothing is rejected: landbot prints the shell's error (exit code 5). It cannot see this for `python3 -m pytest` without pytest, which looks like a failing test.
+
 ## Example
 
-    git push origin my-branch:ready/fix-parser   # or: git branch ready/fix-parser
-    landbot run --repo /srv/agent-repo
-    landbot status --repo /srv/agent-repo
+A new repository with two branches; the gate fails when a file named `broken` exists.
+
+```console
+$ git init -q -b main demo && cd demo && git config user.name Ann && git config user.email ann@example.invalid
+$ echo 'gate = "test ! -e broken"' > landbot.toml && echo 'rejects/' > .gitignore && git add . && git commit -qm start
+$ git switch -qc ready/docs && touch docs && git add . && git commit -qm docs
+$ git switch -qc ready/parser main && touch broken && git add . && git commit -qm parser && git switch -q main
+$ landbot run
+landed   docs
+rejected parser (log: rejects/parser.log)
+```
+
+From another clone, an agent hands in a branch with `git push origin my-branch:ready/fix-parser`.
 
 The `systemd/` directory has a oneshot service, a path unit that fires when a `ready/*` branch appears, and a five-minute timer. Edit the paths, then copy them to `/etc/systemd/system/` and enable the path or timer unit. The path unit only sees loose refs; run `git config gc.packRefs false` if the repo packs refs, or use the timer.
 

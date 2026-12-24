@@ -14,7 +14,8 @@ import tempfile
 
 DEFAULTS = {"gate": "pytest -q", "main": "main", "batch_size": 8, "timeout": 600}
 IDENT = ["-c", "user.name=landbot", "-c", "user.email=landbot@example.invalid"]
-EXIT_PAUSED, EXIT_LOCKED = 3, 4
+EXIT_PAUSED, EXIT_LOCKED, EXIT_NO_GATE = 3, 4, 5
+NOT_RUN = (126, 127)  # what the shell answers for "permission denied" and "not found"
 
 
 class Locked(Exception):
@@ -105,7 +106,7 @@ class Lock:
 
 
 def run_gate(cmd, cwd, timeout):
-    """Run the gate command; returns (passed, combined output)."""
+    """Run the gate command; returns (exit code, combined output). A timeout is code 1."""
     p = subprocess.Popen(cmd, shell=True, cwd=cwd, text=True, start_new_session=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
@@ -113,8 +114,12 @@ def run_gate(cmd, cwd, timeout):
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         out = (p.communicate()[0] or "") + "\nlandbot: gate timed out after %ss\n" % timeout
-        return False, out
-    return p.returncode == 0, out
+        return 1, out
+    return p.returncode, out
+
+
+class GateCannotRun(Exception):
+    """The shell did not find the gate command, or may not run it, on main itself."""
 
 
 class Queue:
@@ -137,9 +142,14 @@ class Queue:
                 m = git(*IDENT, "merge", "--no-edit", "ready/" + n, cwd=wt, check=False)
                 if m.returncode:
                     return "conflict", None, n, m.stdout + m.stderr
-            ok, out = run_gate(self.cfg["gate"], wt, self.cfg["timeout"])
+            code, out = run_gate(self.cfg["gate"], wt, self.cfg["timeout"])
             tip = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
-            return ("green" if ok else "red"), tip, None, out
+            if code in NOT_RUN:  # a branch may have removed the gate's script: then main still runs it
+                git("reset", "--hard", self.main_tip(), cwd=wt)
+                main_code, main_out = run_gate(self.cfg["gate"], wt, self.cfg["timeout"])
+                if main_code in NOT_RUN:
+                    raise GateCannotRun(main_out.strip())
+            return ("red" if code else "green"), tip, None, out
         finally:
             git("worktree", "remove", "--force", wt, cwd=self.root, check=False)
             shutil.rmtree(tmp, ignore_errors=True)
@@ -195,6 +205,9 @@ def cmd_run(root):
     except Locked:
         print("another landbot run holds the lock")
         return EXIT_LOCKED
+    except GateCannotRun as e:
+        print("%s\nthe gate cannot run, nothing rejected: %s" % (e, cfg["gate"]), file=sys.stderr)
+        return EXIT_NO_GATE
     return 0
 
 

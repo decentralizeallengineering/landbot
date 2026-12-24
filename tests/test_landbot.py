@@ -92,3 +92,34 @@ def test_status_lists_queue(repo, capsys):
     assert landbot.main(["status", "--repo", repo]) == 0
     out = capsys.readouterr().out
     assert "ready (1)" in out and "  a" in out
+
+
+def set_gate(repo, command):
+    with open(os.path.join(repo, "landbot.toml"), "w") as f:
+        f.write('gate = "%s"\ntimeout = 30\n' % command)
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "gate")
+
+
+def test_gate_that_cannot_run_rejects_nothing(repo, capsys):
+    set_gate(repo, "no-such-program -q")
+    for n in ("a", "b"):
+        add_branch(repo, n)
+    assert landbot.main(["run", "--repo", repo]) == 5
+    err = capsys.readouterr().err
+    assert "no-such-program: not found" in err or "no-such-program: command not found" in err
+    assert landbot.branches(repo, "ready") == ["a", "b"] and landbot.branches(repo, "rejected") == []
+
+
+def test_branch_that_removes_the_gate_script_is_rejected(repo):
+    with open(os.path.join(repo, "check.sh"), "w") as f:
+        f.write("#!/bin/sh\n")
+    os.chmod(os.path.join(repo, "check.sh"), 0o755)
+    set_gate(repo, "./check.sh")
+    add_branch(repo, "good")
+    git(repo, "checkout", "-q", "-b", "ready/bad", "main")
+    git(repo, "rm", "-q", "check.sh")
+    git(repo, "commit", "-q", "-m", "bad")
+    git(repo, "checkout", "-q", "main")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert landbot.branches(repo, "rejected") == ["bad"] and landbot.branches(repo, "landed") == ["good"]
