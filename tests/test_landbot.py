@@ -1,4 +1,5 @@
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -161,5 +162,170 @@ def test_an_empty_lock_is_not_a_running_process(repo, capsys):
     with open(os.path.join(repo, ".git", "landbot.lock"), "w"):
         pass
     landbot.main(["status", "--repo", repo])
-    assert "running" not in capsys.readouterr().out
+    assert "state: idle" in capsys.readouterr().out
     assert landbot.main(["run", "--repo", repo]) == 0
+
+
+def test_a_lock_with_a_reused_process_number_is_taken_over(repo):
+    with open(os.path.join(repo, ".git", "landbot.lock"), "w") as f:
+        f.write(str(os.getppid()))  # alive, but not landbot
+    add_branch(repo, "a")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert landbot.branches(repo, "landed") == ["a"]
+
+
+def test_a_second_run_waits_outside(repo, capsys):
+    with landbot.Lock(repo):
+        assert landbot.main(["run", "--repo", repo]) == landbot.EXIT_LOCKED
+        landbot.main(["status", "--repo", repo])
+    assert "state: running" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("prefix,content", [("rejected", "BAD"), ("landed", "ok")])
+def test_a_name_handed_in_again_does_not_stop_the_queue(repo, prefix, content):
+    for n in ("fix", "good1"):
+        add_branch(repo, n, content if n == "fix" else "ok")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    git(repo, "checkout", "-q", "-b", "ready/fix", prefix + "/fix")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "again")
+    git(repo, "checkout", "-q", "main")
+    add_branch(repo, "good2")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert set(landbot.branches(repo, prefix)) >= {"fix", "fix-2"} and "good2" in landbot.branches(repo, "landed")
+    assert landbot.branches(repo, "ready") == []
+    assert prefix == "landed" or os.path.exists(os.path.join(repo, "rejects", "fix-2.log"))
+
+
+def test_a_name_inside_a_taken_name(repo):
+    add_branch(repo, "a", "BAD")
+    landbot.main(["run", "--repo", repo])
+    git(repo, "branch", "-m", "rejected/a", "ready/a/b")
+    git(repo, "branch", "rejected/a", "main")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert set(landbot.branches(repo, "rejected")) == {"a", "a-b-2"}
+
+
+def test_main_that_fails_its_own_gate_rejects_nothing(repo, capsys):
+    set_gate(repo, "echo no module named pytest; false")
+    for n in ("a", "b", "c"):
+        add_branch(repo, n)
+    assert landbot.main(["run", "--repo", repo]) == 5
+    assert "no module named pytest" in capsys.readouterr().err
+    assert sorted(landbot.branches(repo, "ready")) == ["a", "b", "c"]
+
+
+def test_a_branch_without_common_history_is_rejected(repo):
+    git(repo, "checkout", "-q", "--orphan", "ready/alien")
+    git(repo, "commit", "-q", "-m", "alien")
+    git(repo, "checkout", "-q", "main")
+    add_branch(repo, "good")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert landbot.branches(repo, "rejected") == ["alien"] and landbot.branches(repo, "landed") == ["good"]
+
+
+def test_your_own_changes_survive_and_say_why_nothing_lands(repo, capsys):
+    with open(os.path.join(repo, "a.txt"), "w") as f:
+        f.write("mine, not in git\n")
+    git(repo, "checkout", "-q", "-b", "ready/a", "main")
+    git(repo, "add", "a.txt")
+    git(repo, "commit", "-q", "-m", "a")
+    git(repo, "checkout", "-q", "main")
+    with open(os.path.join(repo, "a.txt"), "w") as f:
+        f.write("mine again\n")
+    before = git(repo, "rev-parse", "main")
+    assert landbot.main(["run", "--repo", repo]) == landbot.EXIT_UNJUDGED
+    assert "a.txt" in capsys.readouterr().err and git(repo, "rev-parse", "main") == before
+    assert landbot.branches(repo, "ready") == ["a"]
+    with open(os.path.join(repo, "a.txt")) as f:
+        assert f.read() == "mine again\n"
+
+
+KILL_IN_LANDING = """
+import os, signal, sys
+sys.path.insert(0, %r)
+import landbot
+real, step = landbot.git, int(sys.argv[2])
+seen = [0]
+def git(*args, cwd, check=True):
+    landing = os.path.exists(os.path.join(sys.argv[1], ".git", "landbot.landing"))
+    if landing or args[:2] == ("merge", "--ff-only"):
+        seen[0] += 1
+        if seen[0] == step:
+            if args[0] in ("read-tree", "merge"):  # cut while the files are written
+                repo = sys.argv[1]
+                open(os.path.join(repo, ".git", "index.lock"), "w").close()
+                with open(os.path.join(repo, "a.txt"), "w") as f:
+                    f.write("half")
+                os.path.exists(repo + "/gone.txt") and os.unlink(repo + "/gone.txt")
+            os.kill(os.getpid(), signal.SIGKILL)
+    return real(*args, cwd=cwd, check=check)
+landbot.git = git
+landbot.main(["run", "--repo", sys.argv[1]])
+"""
+
+
+@pytest.mark.parametrize("step", range(1, 7))
+def test_killed_at_every_step_of_a_landing(repo, tmp_path, step):
+    for name in ("gone.txt", "mine.txt"):
+        with open(os.path.join(repo, name), "w") as f:
+            f.write("old\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "files")
+    add_branch(repo, "a", "a" * 5000)
+    git(repo, "checkout", "-q", "-b", "ready/b", "main")
+    git(repo, "rm", "-q", "gone.txt")
+    git(repo, "commit", "-q", "-m", "b")
+    git(repo, "checkout", "-q", "main")
+    with open(os.path.join(repo, "mine.txt"), "w") as f:
+        f.write("my open work\n")
+    script = tmp_path / "kill.py"
+    script.write_text(KILL_IN_LANDING % os.path.dirname(landbot.__file__))
+    p = subprocess.run([sys.executable, str(script), repo, str(step)], capture_output=True, text=True)
+    assert p.returncode in (-signal.SIGKILL, 0), p.stderr
+    add_branch_beside(repo, tmp_path, "later")
+    assert landbot.main(["run", "--repo", repo]) == 0
+    assert sorted(landbot.branches(repo, "landed")) == ["a", "b", "later"] and landbot.branches(repo, "ready") == []
+    assert git(repo, "status", "--porcelain").split() == ["M", "mine.txt"]
+    with open(os.path.join(repo, "a.txt")) as f:
+        assert len(f.read()) == 5000
+    with open(os.path.join(repo, "mine.txt")) as f:
+        assert f.read() == "my open work\n"
+
+
+def add_branch_beside(repo, tmp_path, name):
+    """A new ready branch without touching the checkout of main."""
+    wt = str(tmp_path / ("wt-" + name))
+    git(repo, "worktree", "add", "-q", "-b", "ready/" + name, wt, "main")
+    with open(os.path.join(wt, name + ".txt"), "w") as f:
+        f.write("ok")
+    git(wt, "add", ".")
+    git(wt, "commit", "-q", "-m", name)
+
+
+@pytest.mark.skipif(not os.environ.get("LANDBOT_SMALL_DISK"), reason="needs a small file system of its own")
+@pytest.mark.parametrize("free_kb", [0, 8, 16, 32, 48, 64, 100, 200, 400])
+@pytest.mark.parametrize("gate", ["true", "head -c 300000 /dev/zero > out.tmp"])
+def test_full_disk_rejects_nothing_and_the_next_run_lands(tmp_path, monkeypatch, free_kb, gate):
+    disk = os.environ["LANDBOT_SMALL_DISK"]
+    r = os.path.join(disk, "repo-%d-%d" % (free_kb, len(gate)))
+    os.mkdir(r)
+    git(r, "init", "-q", "-b", "main")
+    set_gate(r, gate)
+    for n in ("a", "b", "c"):
+        add_branch(r, n, n * 9000)
+    os.mkdir(os.path.join(disk, "tmp"))
+    monkeypatch.setenv("TMPDIR", os.path.join(disk, "tmp"))
+    monkeypatch.setattr(landbot.tempfile, "tempdir", None)
+    ballast = os.path.join(disk, "ballast")
+    free = shutil.disk_usage(disk).free
+    with open(ballast, "wb") as f:
+        f.write(b"x" * (free - free_kb * 1024))
+    full = landbot.main(["run", "--repo", r])
+    landed = landbot.branches(r, "landed")
+    assert landbot.branches(r, "rejected") == [] and full == (0 if len(landed) == 3 else landbot.EXIT_UNJUDGED)
+    os.unlink(ballast)
+    assert landbot.main(["run", "--repo", r]) == 0
+    assert sorted(landbot.branches(r, "landed")) == ["a", "b", "c"]
+    assert git(r, "status", "--porcelain") == "" and os.listdir(os.path.join(disk, "tmp")) == []
+    shutil.rmtree(os.path.join(disk, "tmp"))
+    shutil.rmtree(r)

@@ -5,17 +5,19 @@ in a temporary worktree, runs the gate command once on the batch, and lands
 the batch if green. If red it bisects to find the bad refs and rejects them.
 """
 import argparse
+import fcntl
+import json
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 DEFAULTS = {"gate": "pytest -q", "main": "main", "batch_size": 8, "timeout": 600}
 IDENT = ["-c", "user.name=landbot", "-c", "user.email=landbot@example.invalid"]
-EXIT_PAUSED, EXIT_LOCKED, EXIT_NO_GATE = 3, 4, 5
-NOT_RUN = (126, 127)  # what the shell answers for "permission denied" and "not found"
+EXIT_PAUSED, EXIT_LOCKED, EXIT_UNJUDGED = 3, 4, 5
 
 
 class Locked(Exception):
@@ -62,60 +64,61 @@ def branches(root, prefix):
     return [b[len(prefix) + 1:] for b in out.split() if b]
 
 
-def pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 class Lock:
-    """Exclusive lock file in the git dir; a lock held by a dead pid is stolen."""
+    """An flock on a file in the git dir. The kernel lets go of it when its process ends, however it ends.
+
+    The file holds the process number while a run is on, so a number without a lock tells of a killed run.
+    """
 
     def __init__(self, root):
-        gitdir = git("rev-parse", "--absolute-git-dir", cwd=root).stdout.strip()
-        self.path = os.path.join(gitdir, "landbot.lock")
+        self.path = os.path.join(git("rev-parse", "--absolute-git-dir", cwd=root).stdout.strip(), "landbot.lock")
 
-    def held(self):
+    def _take(self, how):
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
-            with open(self.path) as f:
-                pid = int(f.read().strip() or 0)
-            return pid > 0 and pid_alive(pid)
-        except (OSError, ValueError):
-            return False
+            fcntl.flock(fd, how | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        return fd
+
+    def state(self):
+        """"running", "killed" or "idle"."""
+        fd = self._take(fcntl.LOCK_SH)
+        if fd is None:
+            return "running"
+        try:
+            return "killed" if os.read(fd, 20).strip() else "idle"
+        finally:
+            os.close(fd)
 
     def __enter__(self):
-        for _ in range(2):
-            mine = "%s.%d" % (self.path, os.getpid())
-            with open(mine, "w") as f:
-                f.write(str(os.getpid()))
-            try:
-                os.link(mine, self.path)  # the lock appears with its number in it, never empty
-            except FileExistsError:
-                if self.held():
-                    raise Locked(self.path)
-                os.unlink(self.path)  # stale lock
-                continue
-            finally:
-                os.unlink(mine)
-            return self
-        raise Locked(self.path)
+        for _ in range(5):  # `landbot status` looks at the lock for a moment
+            self.fd = self._take(fcntl.LOCK_EX)
+            if self.fd is not None:
+                break
+            time.sleep(0.1)
+        else:
+            raise Locked(self.path)
+        os.ftruncate(self.fd, 0)
+        try:
+            os.write(self.fd, b"%d" % os.getpid())
+        except OSError:  # a full disk: the lock holds without the number
+            pass
+        return self
 
     def __exit__(self, *exc):
-        if os.path.exists(self.path):
-            os.unlink(self.path)
+        os.ftruncate(self.fd, 0)
+        os.close(self.fd)
 
 
 def run_gate(cmd, cwd, timeout):
     """Run the gate command; returns (exit code, combined output). A timeout is code 1."""
     p = subprocess.Popen(cmd, shell=True, cwd=cwd, text=True, start_new_session=True,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    with open(os.path.join(os.path.dirname(cwd), "gate.pid"), "w") as f:
-        f.write(str(p.pid))
     try:
+        with open(os.path.join(os.path.dirname(cwd), "gate.pid"), "w") as f:
+            f.write(str(p.pid))
         out, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
@@ -127,8 +130,59 @@ def run_gate(cmd, cwd, timeout):
     return p.returncode, out
 
 
-class GateCannotRun(Exception):
-    """The shell did not find the gate command, or may not run it, on main itself."""
+class CannotJudge(Exception):
+    """Something other than the branch is in the way, so the branch is neither landed nor rejected."""
+
+
+def need_room(*folders):
+    """Raise when a folder has no room for 1 MB: then a red gate may be the disk and not the branch."""
+    for folder in folders:
+        try:
+            with tempfile.TemporaryFile(dir=folder) as f:
+                f.write(b"x" * 2**20)
+                f.flush()
+        except OSError as e:
+            raise CannotJudge("no room in %s: %s" % (folder, e))
+
+
+def write_whole(path, text):
+    """Write a file so that it is there whole or not at all."""
+    new = path + ".new"
+    try:
+        with open(new, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(new, path)
+    finally:
+        if os.path.exists(new):
+            os.unlink(new)
+
+
+def restore(root, old, new, saved):
+    """Bring the files that differ between two commits to the new one, whatever state a cut left them in.
+
+    Files that are neither old, new nor the beginning of new are somebody's work: they are copied to `saved` first.
+    """
+    names = [n for n in git("diff", "--no-renames", "--name-only", "-z", old, new, cwd=root).stdout.split("\0") if n]
+    if not set(names) & set(git("diff", "--no-renames", "--cached", "--name-only", "-z", new, cwd=root).stdout.split("\0")):
+        return  # git had finished: it moves the index last
+    for n in names:
+        path = os.path.join(root, n)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        with open(path, "rb") as f:
+            have = f.read()
+        blobs = [subprocess.run(["git", "cat-file", "--filters", "%s:%s" % (c, n)], cwd=root, capture_output=True).stdout
+                 for c in (old, new)]
+        if have != blobs[0] and not blobs[1].startswith(have):
+            copy = os.path.join(saved, n)
+            os.makedirs(os.path.dirname(copy), exist_ok=True)
+            shutil.copy2(path, copy)
+            print("kept a copy of %s in %s" % (n, copy))
+    p = subprocess.run(["git", "restore", "--source=" + new, "--staged", "--worktree",
+                        "--pathspec-from-file=-", "--pathspec-file-nul"], cwd=root, text=True, capture_output=True,
+                       input="\0".join(":(literal)" + n for n in names))
+    if p.returncode:
+        raise RuntimeError("git restore failed: " + p.stderr.strip())
 
 
 def clean_up(root):
@@ -155,53 +209,101 @@ def clean_up(root):
 class Queue:
     def __init__(self, root, cfg):
         self.root, self.cfg = root, cfg
+        self.main = "refs/heads/" + cfg["main"]
+        self.green = False   # the gate passed at least once in this run, so it can run here
+        self.suspects = []   # (name, gate output)
+        self.unjudged = []   # (name, reason)
+        self.journal = os.path.join(
+            git("rev-parse", "--absolute-git-dir", cwd=root).stdout.strip(), "landbot.landing")
 
     def main_tip(self):
-        return git("rev-parse", "refs/heads/" + self.cfg["main"], cwd=self.root).stdout.strip()
+        return git("rev-parse", self.main, cwd=self.root).stdout.strip()
 
     def try_batch(self, names):
         """Merge names onto main in a temp worktree and gate it.
 
-        Returns (status, tip, culprit, output); status is "green", "red" or "conflict".
+        Returns (status, tip, culprit, output); status is "green", "red", "conflict" or "unjudged".
         """
         tmp = tempfile.mkdtemp(prefix="landbot-")
         wt = os.path.join(tmp, "wt")
         try:
-            git("worktree", "add", "--detach", wt, self.cfg["main"], cwd=self.root)
+            git("worktree", "add", "--detach", wt, self.main, cwd=self.root)
             for n in names:
-                m = git(*IDENT, "merge", "--no-edit", "ready/" + n, cwd=wt, check=False)
+                m = git(*IDENT, "merge", "--no-edit", "refs/heads/ready/" + n, cwd=wt, check=False)
                 if m.returncode:
-                    return "conflict", None, n, m.stdout + m.stderr
+                    alien = git("merge-base", self.main, "refs/heads/ready/" + n, cwd=self.root, check=False).returncode == 1
+                    unmerged = git("ls-files", "-u", cwd=wt, check=False).stdout
+                    return "conflict" if unmerged or alien else "unjudged", None, n, m.stdout + m.stderr
             code, out = run_gate(self.cfg["gate"], wt, self.cfg["timeout"])
             tip = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
-            if code in NOT_RUN:  # a branch may have removed the gate's script: then main still runs it
-                git("reset", "--hard", self.main_tip(), cwd=wt)
-                main_code, main_out = run_gate(self.cfg["gate"], wt, self.cfg["timeout"])
-                if main_code in NOT_RUN:
-                    raise GateCannotRun(main_out.strip())
+            if code:
+                need_room(tmp, os.path.dirname(self.journal))
             return ("red" if code else "green"), tip, None, out
         finally:
             git("worktree", "remove", "--force", wt, cwd=self.root, check=False)
             shutil.rmtree(tmp, ignore_errors=True)
 
     def land(self, names, tip):
-        main = self.cfg["main"]
-        head = git("symbolic-ref", "--short", "-q", "HEAD", cwd=self.root, check=False).stdout.strip()
-        if head == main:  # keep the checked-out working tree in step
-            git("merge", "--ff-only", tip, cwd=self.root)
-        else:
-            git("update-ref", "refs/heads/" + main, tip, self.main_tip(), cwd=self.root)
+        old = self.main_tip()
+        head = git("symbolic-ref", "-q", "HEAD", cwd=self.root, check=False).stdout.strip()
+        files = head == self.main  # main is checked out: bring its files along
+        if files:
+            dry = git("read-tree", "-n", "-m", "-u", old, tip, cwd=self.root, check=False)
+            if dry.returncode:
+                raise CannotJudge("your own changes in %s are in the way:\n%s" % (self.root, dry.stderr.strip()))
+        write_whole(self.journal, json.dumps({"old": old, "new": tip, "files": files, "names": names}))
+        git("update-ref", self.main, tip, old, cwd=self.root)
+        if files:
+            git("read-tree", "-m", "-u", old, tip, cwd=self.root)
+        self.finish(names)
+
+    def finish(self, names):
         for n in names:
-            git("branch", "-m", "ready/" + n, "landed/" + n, cwd=self.root)
-            print("landed   %s" % n)
+            if n in branches(self.root, "ready"):
+                print("landed   %s" % n + self.rename(n, "landed"))
+        os.unlink(self.journal)
+
+    def recover(self):
+        """Finish a landing that was cut: the journal says from where to where."""
+        try:
+            with open(self.journal) as f:
+                cut = json.load(f)
+        except FileNotFoundError:
+            return
+        moved = git("merge-base", "--is-ancestor", cut["new"], self.main, cwd=self.root, check=False).returncode == 0
+        if not moved:  # cut before main moved: nothing has happened
+            return os.unlink(self.journal)
+        head = git("symbolic-ref", "-q", "HEAD", cwd=self.root, check=False).stdout.strip()
+        if cut["files"] and head == self.main:
+            index_lock = os.path.join(os.path.dirname(self.journal), "index.lock")
+            for _ in range(20):  # its git may still be at work
+                if not os.path.exists(index_lock):
+                    break
+                time.sleep(0.1)
+            else:
+                os.unlink(index_lock)
+            restore(self.root, cut["old"], cut["new"], os.path.join(os.path.dirname(self.journal), "landbot-saved"))
+        print("finished a landing that was cut")
+        self.finish(cut["names"])
+
+    def rename(self, name, prefix):
+        """Move ready/<name> to <prefix>/<name>, with a number when that is taken. Returns " as NEW" if so."""
+        taken, new, i = branches(self.root, prefix), name, 1
+        while any(t == new or t.startswith(new + "/") or new.startswith(t + "/") for t in taken):
+            i += 1
+            new = "%s-%d" % (name.replace("/", "-"), i)
+        if prefix == "rejected":
+            log = os.path.join(self.root, "rejects", new + ".log")
+            os.makedirs(os.path.dirname(log), exist_ok=True)
+            write_whole(log, self.log)
+        git("branch", "-m", "ready/" + name, prefix + "/" + new, cwd=self.root)
+        self.renamed = new
+        return "" if new == name else " as " + new
 
     def reject(self, name, log):
-        path = os.path.join(self.root, "rejects", name + ".log")
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(log)
-        git("branch", "-m", "ready/" + name, "rejected/" + name, cwd=self.root)
-        print("rejected %s (log: rejects/%s.log)" % (name, name))
+        self.log = log
+        other = self.rename(name, "rejected")
+        print("rejected %s%s (log: rejects/%s.log)" % (name, other, self.renamed))
 
     def solve(self, names):
         """Land the batch if green, otherwise halve it and recurse."""
@@ -209,15 +311,32 @@ class Queue:
             return
         status, tip, culprit, out = self.try_batch(names)
         if status == "green":
+            self.green = True
             return self.land(names, tip)
         if status == "conflict":
             self.reject(culprit, out)
-            return self.solve([n for n in names if n != culprit])
-        if len(names) == 1:
-            return self.reject(names[0], out)
-        mid = len(names) // 2
-        self.solve(names[:mid])  # lands what it can, so the right half gates on the new main
-        self.solve(names[mid:])
+        elif status == "unjudged":
+            self.unjudged.append((culprit, out))
+        elif len(names) == 1:
+            self.suspects.append((names[0], out))
+            return
+        else:
+            mid = len(names) // 2
+            self.solve(names[:mid])  # lands what it can, so the right half gates on the new main
+            return self.solve(names[mid:])
+        self.solve([n for n in names if n != culprit])
+
+    def run(self, names):
+        """Judge the batch. A branch is rejected only when the gate is known to pass without it."""
+        self.solve(names)
+        if self.suspects and not self.green:
+            status, _, _, out = self.try_batch([])
+            if status != "green":
+                raise CannotJudge("%s\nmain itself does not pass the gate: %s" % (out.strip(), self.cfg["gate"]))
+        for name, out in self.suspects:
+            self.reject(name, out)
+        if self.unjudged:
+            raise CannotJudge("\n".join("%s: %s" % (n, out.strip()) for n, out in self.unjudged))
 
 
 def cmd_run(root):
@@ -228,17 +347,19 @@ def cmd_run(root):
         with Lock(root):
             clean_up(root)
             cfg = load_config(root)
+            queue = Queue(root, cfg)
+            queue.recover()
             batch = branches(root, "ready")[: int(cfg["batch_size"])]
             if not batch:
                 print("queue empty")
                 return 0
-            Queue(root, cfg).solve(batch)
+            queue.run(batch)
     except Locked:
         print("another landbot run holds the lock")
         return EXIT_LOCKED
-    except GateCannotRun as e:
-        print("%s\nthe gate cannot run, nothing rejected: %s" % (e, cfg["gate"]), file=sys.stderr)
-        return EXIT_NO_GATE
+    except (CannotJudge, RuntimeError, OSError) as e:
+        print("%s\nlandbot stopped; what is still in ready/ was not judged" % e, file=sys.stderr)
+        return EXIT_UNJUDGED
     return 0
 
 
@@ -247,10 +368,9 @@ def cmd_status(root):
     paused = os.path.exists(os.path.join(root, ".pause"))
     print("main: %s   gate: %s   batch_size: %s   timeout: %ss" %
           (cfg["main"], cfg["gate"], cfg["batch_size"], cfg["timeout"]))
-    lock = Lock(root)
-    killed = not lock.held() and os.path.exists(lock.path)
-    print("state: %s%s%s" % ("running" if lock.held() else "idle", ", paused" if paused else "",
-                             ", the last run was killed" if killed else ""))
+    state = Lock(root).state()
+    print("state: %s%s%s" % ("running" if state == "running" else "idle", ", paused" if paused else "",
+                             ", the last run was killed" if state == "killed" else ""))
     for prefix in ("ready", "landed", "rejected"):
         names = branches(root, prefix)
         print("%s (%d)" % (prefix, len(names)))

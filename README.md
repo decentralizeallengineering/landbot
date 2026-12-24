@@ -6,7 +6,7 @@ A local merge queue for git branches. It tests a batch, halves it when the tests
 
 The number in the picture: sixteen demo branches, one of them broken, with `batch_size = 16`. Nine test runs, fifteen landed, one rejected.
 
-Python 3.10+. Apache-2.0.
+Python 3.10+, git 2.25+, Linux or macOS. Apache-2.0.
 
 ## How it works
 
@@ -27,10 +27,10 @@ or run `python3 landbot.py` directly.
 Copy `landbot.toml.example` to `landbot.toml` in the repo root. Keys: `gate` (command, default `pytest -q`), `main` (default `main`), `batch_size` (default 8), `timeout` (seconds, default 600). Add `.pause` and `rejects/` to the repo's `.gitignore`.
 
 - `touch .pause` stops runs (exit code 3); delete it to resume.
-- A lock file in the git directory prevents two runs at once (exit code 4). If a run was killed, `landbot status` says so, and the next run removes its lock, worktree and gate process first (finding that process needs Linux).
-- Landing moves main to the gated batch commit with a fast-forward. If main is checked out in the repo, the working tree is updated too.
-
-- If the gate command is not found or may not run, also on main itself, nothing is rejected: landbot prints the shell's error (exit code 5). It cannot see this for `python3 -m pytest` without pytest, which looks like a failing test.
+- Two runs never work at once (exit code 4). The lock ends with its process, so a killed run blocks nobody: the next one removes its worktree and gate process (finding that process needs Linux) and finishes a landing that was cut.
+- Landing moves main to the gated batch commit. If main is checked out in the repo, its files follow. Your own uncommitted changes stay; if they are in the way, nothing lands and landbot says which file it is.
+- A branch is rejected only for a merge conflict, or when it fails a gate that passes without it. If main itself fails the gate, a program is missing or the disk is full, the branches stay in `ready/` and landbot prints the reason (exit code 5).
+- A name that is taken gets a number: `rejected/fix-2`, `rejects/fix-2.log`.
 
 ## Example
 
